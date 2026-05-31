@@ -1,0 +1,2 @@
+﻿SMS login template starts with: 【江西聚梦实业】您的登录验证码是：{CODE}，{EXPIR
+Taikang uwFailMsg sample: 请求超时，请稍后重试\

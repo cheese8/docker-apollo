@@ -1,0 +1,243 @@
+#!/bin/bash
+set -e
+set -x
+
+portalPath="/apollo-portal"
+portalShellPath="/apollo-portal/scripts/startup.sh"
+
+ensure_tools() {
+  command -v curl >/dev/null 2>&1 || apk add --no-cache curl
+}
+
+wait_for_url() {
+  local url="$1"
+  local name="$2"
+  local max="${3:-90}"
+  local i
+  for i in $(seq 1 "$max"); do
+    if curl -fsS --connect-timeout 2 --max-time 5 "$url" >/dev/null 2>&1; then
+      echo "[wait] ${name} ready: ${url}"
+      return 0
+    fi
+    echo "[wait] ${name} (${i}/${max}): ${url}"
+    sleep 2
+  done
+  echo "[wait] ERROR: ${name} timeout: ${url}" >&2
+  return 1
+}
+
+wait_for_eureka_ready() {
+  wait_for_url "http://localhost:${1}/eureka/apps" "eureka-server" 90
+}
+
+wait_for_eureka_admin() {
+  local config_port="$1"
+  local max="${2:-90}"
+  local i
+  for i in $(seq 1 "$max"); do
+    if curl -fsS "http://localhost:${config_port}/eureka/apps/APOLLO-ADMINSERVICE" 2>/dev/null | grep -q '<status>UP</status>'; then
+      echo "[wait] APOLLO-ADMINSERVICE registered in Eureka"
+      return 0
+    fi
+    echo "[wait] APOLLO-ADMINSERVICE in Eureka (${i}/${max})"
+    sleep 2
+  done
+  echo "[wait] ERROR: APOLLO-ADMINSERVICE not registered in Eureka" >&2
+  return 1
+}
+
+wait_for_meta_admin() {
+  local config_port="$1"
+  local max="${2:-30}"
+  local i
+  for i in $(seq 1 "$max"); do
+    if curl -fsS "http://localhost:${config_port}/services/admin" 2>/dev/null | grep -q 'apollo-adminservice'; then
+      echo "[wait] meta-admin-api ready: http://localhost:${config_port}/services/admin"
+      return 0
+    fi
+    echo "[wait] meta-admin-api (${i}/${max})"
+    sleep 2
+  done
+  echo "[wait] ERROR: meta-admin-api timeout" >&2
+  return 1
+}
+
+start_config_service() {
+  local configShellPath="$1"
+  local targetConfigPort="$2"
+  # Config 内嵌 Eureka Server，关闭 Client 自注册，避免 Tomcat 就绪前 Connection refused
+  JAVA_OPTS=""
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.client.register-with-eureka=false"
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.client.fetch-registry=true"
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.client.service-url.defaultZone=http://localhost:${targetConfigPort}/eureka/"
+  export JAVA_OPTS
+  ${configShellPath}
+}
+
+start_admin_service() {
+  local adminShellPath="$1"
+  local targetConfigPort="$2"
+  # Admin 必须作为 Eureka Client 注册到 Config Service
+  JAVA_OPTS=""
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.client.register-with-eureka=true"
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.client.fetch-registry=true"
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.client.service-url.defaultZone=http://localhost:${targetConfigPort}/eureka/"
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.instance.prefer-ip-address=false"
+  JAVA_OPTS="${JAVA_OPTS} -Deureka.instance.hostname=localhost"
+  export JAVA_OPTS
+  ${adminShellPath}
+}
+
+function startENV()
+{
+    targetENV=${1}
+    targetDb=${2}
+    targetDbUser=${3}
+    targetDbPwd=${4}
+    targetAdminPort=${5}
+    targetConfigPort=${6}
+    targetEnvAddr=${7}
+
+  configPath="/apollo-config/"${targetENV}
+  configShellPath=${configPath}"/scripts/startup.sh"
+  adminPath="/apollo-admin/"${targetENV}
+  adminShellPath=${adminPath}"/scripts/startup.sh"
+  if [[ ! -d "/apollo-config/${targetENV}/scripts" ]];then
+    mkdir -p "/apollo-config/${targetENV}" "/apollo-admin/${targetENV}"
+    unzip /apollo-configservice-${VERSION}-github.zip -d /apollo-config/${targetENV}
+    sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.url=${targetDb} \"" ${configShellPath}
+    sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.username=${targetDbUser} \"" ${configShellPath}
+    sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.password=${targetDbPwd} \"" ${configShellPath}
+    if [[ -n "${targetConfigPort}" ]];then
+      sed -i -e "s/^SERVER_PORT=.*$/SERVER_PORT=${targetConfigPort}/" ${configShellPath}
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.client.register-with-eureka=false\"" ${configShellPath}
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.client.fetch-registry=true\"" ${configShellPath}
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.client.service-url.defaultZone=http://localhost:${targetConfigPort}/eureka/\"" ${configShellPath}
+        if [[ -n "${PORTAL_DB}" ]];then
+          sed -i -r "/-D${targetENV}_meta=.*$/d" ${portalShellPath}
+          sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -D${targetENV}_meta=http://localhost:${targetConfigPort}/\"" ${portalShellPath}
+        fi
+    fi
+    if [[ -n "${targetEnvAddr}" ]];then
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.instance.ip-address=${targetEnvAddr} \"" ${configShellPath}
+    fi
+  fi
+  start_config_service "${configShellPath}" "${targetConfigPort}"
+  wait_for_eureka_ready "${targetConfigPort}"
+
+  if [[ "${ONLY_CONFIG}" != [tT][rR][uU][eE] ]];then
+    if [[ ! -d "/apollo-admin/${targetENV}/scripts" ]];then
+      mkdir -p "/apollo-admin/${targetENV}"
+      unzip /apollo-adminservice-${VERSION}-github.zip -d /apollo-admin/${targetENV}
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.url=${targetDb} \"" ${adminShellPath}
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.username=${targetDbUser} \"" ${adminShellPath}
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.password=${targetDbPwd} \"" ${adminShellPath}
+      if [[ -n "${targetAdminPort}" ]];then
+        sed -i -e "s/^SERVER_PORT=.*$/SERVER_PORT=${targetAdminPort}/" ${adminShellPath}
+      fi
+      if [[ -n "${targetConfigPort}" ]];then
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.client.service-url.defaultZone=http://localhost:${targetConfigPort}/eureka/\"" ${adminShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.instance.prefer-ip-address=false\"" ${adminShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.instance.hostname=localhost\"" ${adminShellPath}
+      fi
+      if [[ -n "${targetEnvAddr}" ]];then
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Deureka.instance.ip-address=${targetEnvAddr} \"" ${adminShellPath}
+      fi
+    fi
+    start_admin_service "${adminShellPath}" "${targetConfigPort}"
+    wait_for_eureka_admin "${targetConfigPort}"
+    sleep 3
+    wait_for_meta_admin "${targetConfigPort}" 60
+  fi
+}
+
+function startPortal()
+{
+  if [[ ! -d "/apollo-portal/scripts" ]];then
+    unzip /apollo-portal-${VERSION}-github.zip -d ${portalPath}
+    sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.url=${PORTAL_DB} \"" ${portalShellPath}
+    if [[ -n "${PORTAL_DB_USER}" ]];then
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.username=${PORTAL_DB_USER} \"" ${portalShellPath}
+    fi
+    if [[ -n "${PORTAL_DB_PWD}" ]];then
+      sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dspring.datasource.password=${PORTAL_DB_PWD} \"" ${portalShellPath}
+    fi
+    if [[ -n "${PORTAL_PORT}" ]];then
+      sed -i -e "s/^SERVER_PORT=.*$/SERVER_PORT=${PORTAL_PORT}/" ${portalShellPath}
+    fi
+
+    if [[ -n "${DEV_URL}" ]];then
+        sed -i -r "/-Ddev_meta=.*$/d" ${portalShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Ddev_meta=${DEV_URL}/\"" ${portalShellPath}
+    fi
+    if [[ -n "${FAT_URL}" ]];then
+        sed -i -r "/-Dfat_meta=.*$/d" ${portalShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dfat_meta=${FAT_URL}/\"" ${portalShellPath}
+    fi
+    if [[ -n "${TEST_URL}" ]];then
+        sed -i -r "/-Dtest_meta=.*$/d" ${portalShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dtest_meta=${TEST_URL}/\"" ${portalShellPath}
+    fi
+    if [[ -n "${UAT_URL}" ]];then
+        sed -i -r "/-Duat_meta=.*$/d" ${portalShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Duat_meta=${UAT_URL}/\"" ${portalShellPath}
+    fi
+    if [[ -n "${PRO_URL}" ]];then
+        sed -i -r "/-Dpro_meta=.*$/d" ${portalShellPath}
+        sed -i -e "/^SERVER_PORT=.*$/a\export JAVA_OPTS=\"\$JAVA_OPTS -Dpro_meta=${PRO_URL}/\"" ${portalShellPath}
+    fi
+  fi
+}
+
+
+if [ "$#" == "0" ];then
+    ensure_tools
+
+    if [[ -n "${PORTAL_DB}" ]];then
+        startPortal
+    fi
+
+      if [[ -n "${DEV_URL}" ]];then
+          echo "conn remote dev server."
+      elif [[ -n "${DEV_DB}" ]];then
+          startENV dev ${DEV_DB} ${DEV_DB_USER} ${DEV_DB_PWD} ${DEV_ADMIN_PORT} ${DEV_CONFIG_PORT} ${DEV_LB}
+      fi
+
+      if [[ -n "${FAT_URL}" ]];then
+          echo "conn remote fat server."
+      elif [[ -n "${FAT_DB}" ]];then
+          startENV fat ${FAT_DB} ${FAT_DB_USER} ${FAT_DB_PWD} ${FAT_ADMIN_PORT} ${FAT_CONFIG_PORT} ${FAT_LB}
+      fi
+
+      if [[ -n "${TEST_URL}" ]];then
+          echo "conn remote test server."
+      elif [[ -n "${TEST_DB}" ]];then
+          startENV test ${TEST_DB} ${TEST_DB_USER} ${TEST_DB_PWD} ${TEST_ADMIN_PORT} ${TEST_CONFIG_PORT} ${TEST_LB}
+      fi
+
+      if [[ -n "${UAT_URL}" ]];then
+          echo "conn remote fat server."
+      elif [[ -n "${UAT_DB}" ]];then
+          startENV uat ${UAT_DB} ${UAT_DB_USER} ${UAT_DB_PWD} ${UAT_ADMIN_PORT} ${UAT_CONFIG_PORT} ${UAT_LB}
+      fi
+
+      if [[ -n "${PRO_URL}" ]];then
+          echo "conn remote pro server."
+      elif [[ -n "${PRO_DB}" ]];then
+          startENV pro ${PRO_DB} ${PRO_DB_USER} ${PRO_DB_PWD} ${PRO_ADMIN_PORT} ${PRO_CONFIG_PORT} ${PRO_LB}
+      fi
+
+      if [[ -n "${PORTAL_DB}" ]];then
+       ${portalShellPath}
+      fi
+
+    loop=1
+    while [ ${loop} -eq 1 ]
+    do
+        /usr/local/bin/healthcheck || exit 1
+        sleep 300
+    done
+
+else
+    exec "$@"
+fi

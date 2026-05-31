@@ -1,0 +1,62 @@
+services:
+  apollo-db-init:
+    image: mysql:8.4
+    restart: "no"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./scripts/init-db.sh:/init-db.sh:ro
+      - ./apolloportaldb.sql:/sql/apolloportaldb.sql:ro
+      - ./apolloconfigdb.sql:/sql/apolloconfigdb.sql:ro
+    environment:
+      MYSQL_HOST: host.docker.internal
+      MYSQL_PORT: 3306
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${APOLLO_DB_PWD:-12345678}
+      DEV_CONFIG_PORT: ${DEV_CONFIG_PORT:-18080}
+      TEST_CONFIG_PORT: ${TEST_CONFIG_PORT:-18081}
+    entrypoint: ["/bin/bash", "/init-db.sh"]
+
+  apollo:
+    build: .
+    image: docker-apollo:local
+    container_name: apollo
+    restart: always
+    depends_on:
+      apollo-db-init:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${PORTAL_PORT:-18070}:${PORTAL_PORT:-18070}"
+      - "${DEV_CONFIG_PORT:-18080}:${DEV_CONFIG_PORT:-18080}"
+      - "${DEV_ADMIN_PORT:-18090}:${DEV_ADMIN_PORT:-18090}"
+      - "${TEST_CONFIG_PORT:-18081}:${TEST_CONFIG_PORT:-18081}"
+      - "${TEST_ADMIN_PORT:-18091}:${TEST_ADMIN_PORT:-18091}"
+    volumes:
+      - ./logs:/opt
+      - ./docker-entrypoint:/usr/local/bin/docker-entrypoint:ro
+
+# 首次或 docker compose down 后执行 docker compose up -d 即可：
+#   1. apollo-db-init 自动建库导入 SQL（已初始化则跳过）
+#   2. 自动修正 eureka.service.url 为 DEV_CONFIG_PORT
+#   3. apollo 启动 Portal + Dev
+# 需确保宿主机 MySQL 已运行，且 root 密码与 APOLLO_DB_PWD 一致（默认 12345678）
+    environment:
+      PORTAL_PORT: ${PORTAL_PORT:-18070}
+      DEV_CONFIG_PORT: ${DEV_CONFIG_PORT:-18080}
+      DEV_ADMIN_PORT: ${DEV_ADMIN_PORT:-18090}
+      TEST_CONFIG_PORT: ${TEST_CONFIG_PORT:-18081}
+      TEST_ADMIN_PORT: ${TEST_ADMIN_PORT:-18091}
+
+      PORTAL_DB: jdbc:mysql://host.docker.internal:3306/ApolloPortalDB?characterEncoding=utf8&useUnicode=true&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+      PORTAL_DB_USER: root
+      PORTAL_DB_PWD: ${APOLLO_DB_PWD:-12345678}
+
+      DEV_DB: jdbc:mysql://host.docker.internal:3306/ApolloConfigDB?characterEncoding=utf8&useUnicode=true&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+      DEV_DB_USER: root
+      DEV_DB_PWD: ${APOLLO_DB_PWD:-12345678}
+
+      TEST_DB: jdbc:mysql://host.docker.internal:3306/ApolloConfigDBTest?characterEncoding=utf8&useUnicode=true&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+      TEST_DB_USER: root
+      TEST_DB_PWD: ${APOLLO_DB_PWD:-12345678}
